@@ -384,11 +384,6 @@ fn draw_grid(r: Renderer&, pool: slice_pool<buffer::Cell>&, t: tab::Tab&, ox: f3
     }
 }
 
-fn scroll_lines_for(t: tab::Tab&) -> i64 {
-    if t.scroll_frac > 0.001 { return t.scroll + 1; }
-    return t.scroll;
-}
-
 fn draw_sidebar(r: Renderer&, tabs: tab::Tab[:], active: i64, w: f32, h: f32) {
     let sw = sidebar_width(r, w);
     let rh = tab_row_height(r);
@@ -424,8 +419,8 @@ fn draw_sidebar(r: Renderer&, tabs: tab::Tab[:], active: i64, w: f32, h: f32) {
         y += rh;
     }
 
-    if active >= 0 && active < tabs.len && scroll_lines_for(tabs[active]) > 0 {
-        let s = str("+", scroll_lines_for(tabs[active]), " lines");
+    if active >= 0 && active < tabs.len && tab::scroll_lines(tabs[active]) > 0 {
+        let s = str("+", tab::scroll_lines(tabs[active]), " lines");
         var clipped: u8[>..] = [];
         append_clipped(clipped, s, max_chars);
         let sy = h - r.cell_h - 4.0;
@@ -524,7 +519,7 @@ fn draw(r: Renderer&, pool: slice_pool<buffer::Cell>&, tabs: tab::Tab[:], view: 
             }
             draw_cursor(r, tabs[i], ox, PAD, view.cursor_on);
             if !view.show_sidebar && !view.search_active {
-                draw_scroll_hint(r, scroll_lines_for(tabs[i]), w);
+                draw_scroll_hint(r, tab::scroll_lines(tabs[i]), w);
             }
         }
         draw_search(r, view, w, h);

@@ -190,17 +190,17 @@ fn cell_in_range(active: bool, l0: i64, c0: i64, l1: i64, c1: i64,
     return true;
 }
 
-fn is_selected(t: Tab&, line: i64, col: i64) -> bool {
-    if !t.sel_active { return false; }
-    let l0, c0, l1, c1 = order(t);
-    return cell_in_range(true, l0, c0, l1, c1, line, col);
-}
-
 // The absolute line drawn on the viewport's top row. Sub-line scrolling
 // exposes one extra line above `scroll`.
 fn first_line(t: Tab&) -> i64 {
     if t.term.alt_active { return t.term.hist_count; }
     return t.term.hist_count - t.scroll - (if t.scroll_frac > 0.001 { 1 } else { 0 });
+}
+
+// How many whole lines the viewport is scrolled up by, counting the extra
+// line a sub-line offset reveals.
+fn scroll_lines(t: Tab&) -> i64 {
+    return t.term.hist_count - first_line(t);
 }
 
 fn selection_text(t: Tab&, pool: slice_pool<buffer::Cell>&) -> u8[>..] {

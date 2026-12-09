@@ -4,7 +4,6 @@
 
 namespace search_ui;
 
-import std;
 import gfx;
 import slice_pool;
 import .buffer;

@@ -541,13 +541,15 @@ fn handle_events() {
             if handle_key(e) { continue; }
             var out: u8[>..] = [];
             var other_keys: i32 = 0;
+            var kitty: i32 = 0;
             var app_cursor = false;
             if tabs.len > 0 {
                 other_keys = tabs[active].term.other_keys;
+                kitty = tabs[active].term.kitty_flags;
                 app_cursor = buffer::has_mode(tabs[active].term, buffer::MODE_APP_CURSOR);
             }
             if input::encode_key(out, e.scancode, e.keycode, e.mods, other_keys,
-                                 app_cursor) && out.len > 0 {
+                                 app_cursor, kitty) && out.len > 0 {
                 send(out);
             }
         } else if e.kind == gfx::EVENT_TEXT {

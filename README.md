@@ -93,7 +93,7 @@ The window is borderless. Drag the empty part of the tab sidebar, or hold
 - **Alternate screen**: `CSI ? 1049 h/l` (also 47 and 1047). Full-screen programs such as vim, less and Claude get their own grid and restore the normal screen on exit.
 - **Mouse reporting**: X10, 1000 (button), 1002 (drag), 1003 (any motion), 1005 (UTF-8 coordinates) and 1006 (SGR). Hold Shift to override reporting and select text locally.
 - **Application cursor keys**: DECCKM (`CSI ? 1 h` / `l`) is honored, so after a full-screen program sends `smkx` (as `less` and `vim` do) the arrows and Home/End go out as SS3, which is what their terminfo entries name.
-- **Disambiguated keys**: the kitty keyboard protocol's capability query (`CSI ? u`) is answered, so a program can switch on xterm's `modifyOtherKeys` (`CSI > 4 ; 2 m`) and get `CSI 27 ; mod ; key ~` for modified keys. Claude Code uses that for `Shift+Enter` (new line) and `Ctrl+Enter`; everything else keeps its usual encoding.
+- **Disambiguated keys**: the kitty keyboard protocol is implemented — the capability query (`CSI ? u`) is answered, flags push (`CSI > flags u`), pop (`CSI < u`) and set (`CSI = flags ; mode u`), and with the disambiguate flag on, `Shift+Enter`, `Ctrl+Enter`, `Ctrl+I`, `Ctrl+C` and the ctrl/alt forms of a key report their modifiers as `CSI 13;2u` and friends. The primary device-attributes reply (`CSI ? 1;2c`) is answered too, because that is the sentinel the protocol's probe waits for. Claude Code turns this on at startup, which is what makes `Shift+Enter` a new line instead of a submit. A program that asks through xterm's `modifyOtherKeys` (`CSI > 4 ; 2 m`) instead gets `CSI 27 ; mod ; key ~`; one that asks for neither keeps the legacy bytes.
 - **Wheel in full-screen programs**: when a program on the alternate screen does not track the mouse (`less`, `man`, `vim` with the mouse off), the wheel is sent as arrow keys, so its own scrolling still works.
 - **Links**: OSC 8 hyperlinks are attached to cells, and a URL printed as plain text is recognised too, including one wrapped onto the next row. Holding Ctrl (Cmd on macOS) underlines the target under the pointer. A click opens it, whether or not the program is tracking the mouse; Ctrl+click (Cmd+click) does the same and never reaches the program. Dragging off the target selects the text instead — with Shift held when the program owns the mouse. Only `http://`, `https://` and `mailto:` targets are handed to the desktop, through SDL, falling back to `xdg-open` / `gio open` on a Linux build whose SDL has no opener.
 - **OSC 52 clipboard writes** (`OSC 52 ; c ; base64`). Reads are intentionally not implemented.
@@ -102,6 +102,8 @@ The window is borderless. Drag the empty part of the tab sidebar, or hold
 - **Slim bar cursor** (one quad, no glyph redraw), cursor blink, focus tracking, full-screen toggle and font zoom.
 - **Idle cost**: a frame with nothing to do blocks on the PTYs, so a quiet terminal wakes about 100 times a second instead of 250, and a streaming one is read the moment output lands.
 - **IME**: the candidate window is placed at the text cursor. Composed text is committed to the shell; in-progress preedit text is not drawn in the grid.
+- **Erase and color details**: erased cells and scrolled lines take the current background (BCE), `CSI 38:2::r:g:b` / `48:2::r:g:b` sub-parameter colors are read as well as the semicolon form, insert mode (`CSI 4 h`) shifts text right, and `CSI I` / `CSI Z` move between tab stops.
+- **Query replies**: cursor-position (`CSI 6n`), status (`CSI 5n`) and text-area size (`CSI 18t`) reports are answered, which programs use to probe the screen when they cannot read the window size.
 - Truecolor SGR, 256-color, bold, dim, italic, underline and inverse.
 
 ## Keys
@@ -123,6 +125,7 @@ The window is borderless. Drag the empty part of the tab sidebar, or hold
 | `Ctrl+Shift+Plus` / `Minus` | Font larger / smaller |
 | `Ctrl+Shift+F` | Search scrollback |
 | `Enter` / `Shift+Enter` in search | Next / previous hit |
+| `Alt+Tab` | A tab in the shell, as `Esc Tab` (the window manager normally takes this chord) |
 | `Escape` in search | Close search |
 | `Left` / `Right` / `Home` / `End` in search | Move the query caret |
 | `Ctrl+U` in search | Clear the query |

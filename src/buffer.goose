@@ -80,10 +80,19 @@ struct Terminal {
     attrs: u8 = 0,
     wrap_pending: bool = false,
     modes: u32 = 5,
-    // The modifyOtherKeys level the program asked for (CSI > 4 ; n m). Level
-    // 2 wants modified Enter, Tab and friends reported distinctly, which is
-    // what makes Shift+Enter a new line rather than a submit in Claude Code.
+    // The modifyOtherKeys level the program asked for (CSI > 4 ; n m), for a
+    // program that asks that way rather than through the kitty keyboard
+    // protocol below. Level 2 wants modified Enter and friends reported as
+    // CSI 27 ; mod ; key ~.
     other_keys: i32 = 0,
+
+    // The kitty keyboard protocol's flags and its push/pop stack. Bit 1
+    // (disambiguate) is what makes Enter, Tab, Backspace and the ctrl/alt
+    // forms of a key report their modifiers, so Shift+Enter can differ from
+    // Enter; Claude Code switches it on with CSI > 5 u.
+    kitty_flags: i32 = 0,
+    kitty_stack: i32[16] = [0; 16],
+    kitty_depth: i64 = 0,
 
     // Alternate screen (`CSI ? 1049 h`): the normal grid and cursor are
     // parked in main_* while the full-screen app draws on a fresh grid.
@@ -110,6 +119,13 @@ struct Terminal {
 
 fn blank() -> Cell {
     Cell { cp: 32, fg: DEFAULT_FG, bg: DEFAULT_BG, flags: 0 }
+}
+
+// A cell left by an erase or a scroll. xterm fills those with the current
+// background color (BCE), which is what makes a program's colored panels and
+// status lines meet the edge cleanly instead of showing the default color.
+fn erased(t: Terminal&) -> Cell {
+    Cell { cp: 32, fg: t.fg, bg: t.bg, flags: 0 }
 }
 
 fn init(t: Terminal&, pool: slice_pool<Cell>&, cols: i64, rows: i64) {
@@ -140,6 +156,8 @@ fn init(t: Terminal&, pool: slice_pool<Cell>&, cols: i64, rows: i64) {
     t.wrap_pending = false;
     t.modes = MODE_WRAP | MODE_CURSOR_VISIBLE;
     t.other_keys = 0;
+    t.kitty_flags = 0;
+    t.kitty_depth = 0;
     t.alt_active = false;
     t.nlinks = 0;
     t.link_bytes = 0;
@@ -174,24 +192,27 @@ fn cell_at_abs(t: Terminal&, pool: slice_pool<Cell>&, abs: i64, col: i64) -> Cel
 fn clear_row(t: Terminal&, pool: slice_pool<Cell>&, y: i64) {
     if y < 0 || y >= t.rows { return; }
     let base = t.grid_off + y * t.cols;
-    for x in t.cols { pool.items[base + x] = blank(); }
+    let c = erased(t);
+    for x in t.cols { pool.items[base + x] = c; }
 }
 
 fn clear_row_from(t: Terminal&, pool: slice_pool<Cell>&, y: i64, x: i64) {
     if y < 0 || y >= t.rows { return; }
+    let c = erased(t);
     var col = max(x, 0);
     while col < t.cols {
-        pool.items[t.grid_off + y * t.cols + col] = blank();
+        pool.items[t.grid_off + y * t.cols + col] = c;
         col++;
     }
 }
 
 fn clear_row_to(t: Terminal&, pool: slice_pool<Cell>&, y: i64, x: i64) {
     if y < 0 || y >= t.rows { return; }
+    let c = erased(t);
     var col = 0;
     let last = min(x, t.cols - 1);
     while col <= last {
-        pool.items[t.grid_off + y * t.cols + col] = blank();
+        pool.items[t.grid_off + y * t.cols + col] = c;
         col++;
     }
 }
@@ -617,9 +638,25 @@ fn backspace(t: Terminal&) {
     t.wrap_pending = false;
 }
 
-fn tab_forward(t: Terminal&) {
-    let next = ((t.cur_x / 8) + 1) * 8;
-    t.cur_x = min(next, t.cols - 1);
+fn tab_forward(t: Terminal&, n: i64) {
+    var k = max(n, 1);
+    while k > 0 {
+        t.cur_x = min(((t.cur_x / 8) + 1) * 8, t.cols - 1);
+        k--;
+    }
+    t.wrap_pending = false;
+}
+
+// CBT: back to the previous tab stop, which is the last multiple of 8 before
+// the cursor.
+fn tab_backward(t: Terminal&, n: i64) {
+    var x = t.cur_x;
+    var k = max(n, 1);
+    while k > 0 {
+        x = if x > 0 && x % 8 == 0 { x - 8 } else { (x / 8) * 8 };
+        k--;
+    }
+    t.cur_x = clamp(x, 0, t.cols - 1);
     t.wrap_pending = false;
 }
 
@@ -678,6 +715,10 @@ fn put_char(t: Terminal&, pool: slice_pool<Cell>&, cp: u32) {
         line_feed(t, pool);
     }
     if t.cur_x >= t.cols { t.cur_x = t.cols - 1; }
+
+    // IRM (CSI 4 h): printing pushes the rest of the line right instead of
+    // overwriting it.
+    if (t.modes & MODE_INSERT) != 0 { insert_chars(t, pool, width); }
 
     set_cell(t, pool, t.cur_x, t.cur_y,
              Cell { cp: cp, fg: t.fg, bg: t.bg, flags: t.attrs, link: t.link_id });
@@ -820,9 +861,10 @@ fn insert_chars(t: Terminal&, pool: slice_pool<Cell>&, n: i64) {
             pool.items[t.grid_off + t.cur_y * t.cols + x - count];
         x--;
     }
+    let c = erased(t);
     var k = 0;
     while k < count {
-        set_cell(t, pool, t.cur_x + k, t.cur_y, blank());
+        set_cell(t, pool, t.cur_x + k, t.cur_y, c);
         k++;
     }
 }
@@ -835,18 +877,20 @@ fn delete_chars(t: Terminal&, pool: slice_pool<Cell>&, n: i64) {
             pool.items[t.grid_off + t.cur_y * t.cols + x + count];
         x++;
     }
+    let c = erased(t);
     var k = 0;
     while k < count {
-        set_cell(t, pool, t.cols - count + k, t.cur_y, blank());
+        set_cell(t, pool, t.cols - count + k, t.cur_y, c);
         k++;
     }
 }
 
 fn erase_chars(t: Terminal&, pool: slice_pool<Cell>&, n: i64) {
     let count = min(max(n, 1), t.cols - t.cur_x);
+    let c = erased(t);
     var k = 0;
     while k < count {
-        set_cell(t, pool, t.cur_x + k, t.cur_y, blank());
+        set_cell(t, pool, t.cur_x + k, t.cur_y, c);
         k++;
     }
 }
@@ -877,6 +921,11 @@ fn has_mode(t: Terminal&, bit: u32) -> bool {
 
 fn reset(t: Terminal&, pool: slice_pool<Cell>&) {
     if t.alt_active { exit_alt(t, pool); }
+    // The clears below paint with the current background, so drop the pen to
+    // the defaults first and let the erased cells take it.
+    t.fg = DEFAULT_FG;
+    t.bg = DEFAULT_BG;
+    t.attrs = 0;
     for y in t.rows { clear_row(t, pool, y); }
     t.cur_x = 0;
     t.cur_y = 0;
@@ -884,12 +933,11 @@ fn reset(t: Terminal&, pool: slice_pool<Cell>&) {
     t.saved_y = 0;
     t.scroll_top = 0;
     t.scroll_bot = t.rows - 1;
-    t.fg = DEFAULT_FG;
-    t.bg = DEFAULT_BG;
-    t.attrs = 0;
     t.wrap_pending = false;
     t.modes = MODE_WRAP | MODE_CURSOR_VISIBLE;
     t.other_keys = 0;
+    t.kitty_flags = 0;
+    t.kitty_depth = 0;
 }
 
 // Reallocate one grid for a new geometry, keeping the overlapping text.

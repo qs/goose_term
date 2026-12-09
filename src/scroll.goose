@@ -112,10 +112,6 @@ fn by(t: tab::Tab&, lines: i64, ch: f32) -> bool {
     return by_pixels(t, lines * ch, ch);
 }
 
-fn page(t: tab::Tab&, direction: i64, ch: f32) -> bool {
-    return by(t, direction * max(t.term.rows - 1, 1), ch);
-}
-
 fn top(t: tab::Tab&) -> bool {
     if t.term.alt_active { return false; }
     stop();

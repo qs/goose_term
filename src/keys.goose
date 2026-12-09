@@ -11,7 +11,6 @@
 
 namespace keys;
 
-import std;
 import gfx;
 
 // SDL3 scancodes, from SDL_scancode.h.

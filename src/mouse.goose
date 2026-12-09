@@ -66,8 +66,7 @@ fn note_button(st: State&, e: gfx::Event) {
 // Only the schemes a terminal should hand to the desktop. Anything else (a
 // file: or javascript: target a program attached to a cell) is ignored.
 fn open_uri(uri: const u8[:]) {
-    if starts_with(uri, "http://") || starts_with(uri, "https://") ||
-       starts_with(uri, "mailto:") {
+    if buffer::url_scheme_at(uri, 0) {
         pty::open_url(uri);
     }
 }
@@ -122,16 +121,6 @@ fn hover_link(tabs: tab::Tab[:], active: i64, pool: slice_pool<buffer::Cell>&,
     var uri: u8[>..] = [];
     buffer::url_span(tabs[active].term, pool, line, col, uri, span);
     return span;
-}
-
-fn starts_with(s: const u8[:], prefix: const u8[:]) -> bool {
-    if s.len < prefix.len { return false; }
-    var i = 0;
-    while i < prefix.len {
-        if s[i] != prefix[i] { return false; }
-        i++;
-    }
-    return true;
 }
 
 // The sidebar's empty area is the closest thing the borderless window has to

@@ -28,6 +28,10 @@ const MAX_PARAMS: i64 = 32;
 struct Parser {
     state: State = State.Ground,
     params: i32[32] = [0; 32],
+    // Whether the parameter at this slot was introduced by ':' rather than
+    // ';'. SGR uses it to tell sub-parameters (38:2::r:g:b) from the plain
+    // semicolon form, and to skip them as codes of their own.
+    colon: bool[32] = [false; 32],
     nparams: i64 = 0,
     cur: i64 = 0,
     has_cur: bool = false,
@@ -61,9 +65,10 @@ fn reset_csi(p: Parser&) {
     p.inter = 0;
 }
 
-fn push_param(p: Parser&) {
+fn push_param(p: Parser&, colon: bool) {
     if p.nparams < MAX_PARAMS {
         p.params[p.nparams] = p.cur as i32;
+        p.colon[p.nparams] = colon;
         p.nparams += 1;
     }
     p.cur = 0;
@@ -200,7 +205,7 @@ fn control(p: Parser&, t: buffer::Terminal&, pool: slice_pool<buffer::Cell>&, b:
     } else if b == 0x08 {
         buffer::backspace(t);
     } else if b == 0x09 {
-        buffer::tab_forward(t);
+        buffer::tab_forward(t, 1);
     } else if b == 0x18 || b == 0x1a {
         p.state = State.Ground;
     }
@@ -244,7 +249,7 @@ fn csi_entry(p: Parser&, t: buffer::Terminal&, pool: slice_pool<buffer::Cell>&, 
         p.has_cur = true;
         p.state = State.CsiParam;
     } else if b == ';' {
-        push_param(p);
+        push_param(p, false);
         p.state = State.CsiParam;
     } else if b >= 0x3c && b <= 0x3f {
         p.prefix = b;
@@ -265,7 +270,7 @@ fn csi_param(p: Parser&, t: buffer::Terminal&, pool: slice_pool<buffer::Cell>&, 
         if p.cur > 65535 { p.cur = 65535; }
         p.has_cur = true;
     } else if b == ';' || b == ':' {
-        push_param(p);
+        push_param(p, b == ':');
     } else if b >= 0x20 && b <= 0x2f {
         p.inter = b;
         p.state = State.CsiIntermediate;
@@ -278,7 +283,7 @@ fn csi_param(p: Parser&, t: buffer::Terminal&, pool: slice_pool<buffer::Cell>&, 
 }
 
 fn dispatch(p: Parser&, t: buffer::Terminal&, pool: slice_pool<buffer::Cell>&, final: u8) {
-    if p.has_cur || p.nparams == 0 { push_param(p); }
+    if p.has_cur || p.nparams == 0 { push_param(p, false); }
     let count = param(p, 0, 1);
 
     // A private marker (? < > =) or an intermediate byte makes this a
@@ -290,14 +295,8 @@ fn dispatch(p: Parser&, t: buffer::Terminal&, pool: slice_pool<buffer::Cell>&, f
             set_modes(p, t, pool, final == 'h');
         } else if p.prefix == '>' && final == 'm' {
             set_other_keys(p, t);
-        } else if p.prefix == '?' && final == 'u' && p.nparams == 1 && p.params[0] == 0 {
-            // The kitty keyboard protocol's capability query. Answering it is
-            // what gets extended keys switched on at all: Claude Code only
-            // enables modifyOtherKeys (CSI > 4 ; 2 m) for a terminal that
-            // replies, and only then can Shift+Enter differ from Enter. The
-            // reply claims the protocol with no flags set; the keys it then
-            // asks for are reported through modifyOtherKeys.
-            queue_reply(p, "\x1b[?0u");
+        } else if final == 'u' {
+            kitty_key(p, t);
         }
         p.state = State.Ground;
         return;
@@ -317,6 +316,10 @@ fn dispatch(p: Parser&, t: buffer::Terminal&, pool: slice_pool<buffer::Cell>&, f
     } else if final == 'F' {
         buffer::cursor_up(t, count);
         buffer::carriage_return(t);
+    } else if final == 'I' {
+        buffer::tab_forward(t, count);
+    } else if final == 'Z' {
+        buffer::tab_backward(t, count);
     } else if final == 'G' || final == '`' {
         buffer::set_column(t, count - 1);
     } else if final == 'd' {
@@ -355,8 +358,102 @@ fn dispatch(p: Parser&, t: buffer::Terminal&, pool: slice_pool<buffer::Cell>&, f
         buffer::save_cursor(t);
     } else if final == 'u' {
         buffer::restore_cursor(t);
+    } else if final == 'n' {
+        // Device status report. Programs that cannot get the window size any
+        // other way ask for the cursor position (6) and use it to probe the
+        // screen; 5 is the plain "terminal is OK" report.
+        let m = param_raw(p, 0);
+        if m == 6 {
+            var out: u8[>..] = [];
+            out.append("\x1b[");
+            format(out, t.cur_y + 1);
+            out.push(';');
+            format(out, t.cur_x + 1);
+            out.push('R');
+            queue_reply(p, out);
+        } else if m == 5 {
+            queue_reply(p, "\x1b[0n");
+        }
+    } else if final == 't' {
+        // Window operations: report the text area size in cells for 18.
+        if param_raw(p, 0) == 18 {
+            var out: u8[>..] = [];
+            out.append("\x1b[8;");
+            format(out, t.rows);
+            out.push(';');
+            format(out, t.cols);
+            out.push('t');
+            queue_reply(p, out);
+        }
+    } else if final == 'c' {
+        // Primary device attributes. Programs use it to learn what the
+        // terminal is, and ones that also look for the kitty keyboard
+        // protocol use the answer as the sentinel that ends their probe: with
+        // only the CSI ? u reply, the probe never completes and the program
+        // decides the terminal cannot disambiguate its keys.
+        queue_reply(p, "\x1b[?1;2c");
     }
     p.state = State.Ground;
+}
+
+// The kitty keyboard protocol, keyed on the CSI prefix: ? asks which flags are
+// on, > pushes a level and < pops, and = changes them in place.
+fn kitty_key(p: Parser&, t: buffer::Terminal&) {
+    if p.prefix == '?' {
+        // Report what is on now, so a program that asks after pushing sees
+        // its own flags.
+        var out: u8[>..] = [];
+        for b in "\x1b[?" { out.push(b); }
+        format(out, t.kitty_flags);
+        out.push('u');
+        queue_reply(p, out);
+    } else if p.prefix == '>' {
+        kitty_push(p, t);
+    } else if p.prefix == '<' {
+        kitty_pop(p, t);
+    } else if p.prefix == '=' {
+        kitty_set(p, t);
+    }
+}
+
+const KITTY_STACK_MAX: i64 = 16;
+
+// CSI > flags u: save the level in force and turn on `flags`. The default
+// when it is omitted is zero, and a full stack evicts its oldest entry.
+fn kitty_push(p: Parser&, t: buffer::Terminal&) {
+    if t.kitty_depth >= KITTY_STACK_MAX {
+        var i = 1;
+        while i < KITTY_STACK_MAX {
+            t.kitty_stack[i - 1] = t.kitty_stack[i];
+            i++;
+        }
+        t.kitty_depth = KITTY_STACK_MAX - 1;
+    }
+    t.kitty_stack[t.kitty_depth] = t.kitty_flags;
+    t.kitty_depth += 1;
+    t.kitty_flags = clamp(param_raw(p, 0), 0, 31) as i32;
+}
+
+// CSI < number u: pop that many levels, one by default. Emptying the stack
+// turns every enhancement off, as the protocol asks.
+fn kitty_pop(p: Parser&, t: buffer::Terminal&) {
+    var n = if p.nparams >= 1 && p.params[0] > 0 { p.params[0] as i64 } else { 1 };
+    while n > 0 && t.kitty_depth > 0 {
+        t.kitty_depth -= 1;
+        t.kitty_flags = t.kitty_stack[t.kitty_depth];
+        n--;
+    }
+    if t.kitty_depth == 0 { t.kitty_flags = 0; }
+}
+
+// CSI = flags ; mode u: 1 replaces the flags, 2 sets the given bits and 3
+// clears them.
+fn kitty_set(p: Parser&, t: buffer::Terminal&) {
+    let flags = clamp(param_raw(p, 0), 0, 31) as i32;
+    let mode = if p.nparams >= 2 { param_raw(p, 1) } else { 1 };
+    if mode == 1 { t.kitty_flags = flags; }
+    else if mode == 2 { t.kitty_flags = t.kitty_flags | flags; }
+    else if mode == 3 { t.kitty_flags = t.kitty_flags & ~flags; }
 }
 
 fn set_other_keys(p: Parser&, t: buffer::Terminal&) {
@@ -425,6 +522,11 @@ fn set_modes(p: Parser&, t: buffer::Terminal&, pool: slice_pool<buffer::Cell>&, 
 fn sgr(p: Parser&, t: buffer::Terminal&) {
     var i = 0;
     while i < p.nparams {
+        // A colon introduces a sub-parameter of the code before it (4:3 is a
+        // curly underline, not an italic after an underline), so it is never
+        // an SGR code in its own right. Codes that read sub-parameters below
+        // consume them and jump past them.
+        if i > 0 && p.colon[i - 1] { i += 1; continue; }
         let v = p.params[i] as i64;
         if v == 0 {
             t.fg = buffer::DEFAULT_FG;
@@ -468,7 +570,17 @@ fn sgr(p: Parser&, t: buffer::Terminal&) {
                 if kind == 5 && i + 2 < p.nparams {
                     color = buffer::color256(p.params[i + 2]);
                     used = 2;
+                } else if kind == 2 && p.colon[i] && i + 5 < p.nparams {
+                    // CSI 38:2:<colorspace>:r:g:b. The colour space is
+                    // optional and usually empty, but it still takes a
+                    // parameter, so the triple sits one slot later.
+                    color = buffer::pack_color(p.params[i + 3],
+                                               p.params[i + 4],
+                                               p.params[i + 5]);
+                    used = 5;
                 } else if kind == 2 && i + 4 < p.nparams {
+                    // CSI 38;2;r;g;b, or the colon form without a colour
+                    // space (CSI 38:2:r:g:b).
                     color = buffer::pack_color(p.params[i + 2],
                                                p.params[i + 3],
                                                p.params[i + 4]);
